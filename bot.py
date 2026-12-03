@@ -114,13 +114,13 @@ async def auth(request, handler):
     return response
 
 async def status(request):
-    guild = bot.get_guild(GUILD)
+    guild = configured_guild()
     vc = guild.voice_client if guild else None
     return web.json_response({"ready":bot.is_ready(), "invite":discord.utils.oauth_url(bot.user.id, permissions=discord.Permissions(connect=True,speak=True,view_channel=True), scopes=("bot",)) if bot.user else None, "channels":[{"id":str(c.id),"name":c.name} for c in guild.voice_channels] if guild else [], "channel":str(vc.channel.id) if vc and vc.channel else None, "current":current, "queue":list(queue), "paused":bool(vc and vc.is_paused()), "volume":volume, "error":error})
 
 async def action(request):
     global volume, generation, current
-    guild = bot.get_guild(GUILD)
+    guild = configured_guild()
     if not guild:
         return web.json_response({"error":"Invita el bot al servidor configurado"},status=409)
     data = await request.json()
@@ -175,17 +175,24 @@ async def action(request):
         logging.warning("Action %s failed: %s", cmd, type(exc).__name__)
         return web.json_response({"error":str(exc) if isinstance(exc, ValueError) else "Error de conexión o proveedor; consulta los logs"},status=400)
 
+async def index(request):
+    return web.FileResponse(os.path.join(os.path.dirname(__file__), "index.html"))
+
+async def health(request):
+    return web.Response(text="ok")
+
 async def main():
     global loop
     loop = asyncio.get_running_loop()
     app = web.Application(middlewares=[auth], client_max_size=16384)
-    app.router.add_get("/", lambda r: web.FileResponse(os.path.join(os.path.dirname(__file__),"index.html")))
+    app.router.add_get("/", index)
     app.router.add_get("/api/status",status)
     app.router.add_post("/api/action",action)
-    app.router.add_get("/health",lambda r:web.Response(text="ok"))
+    app.router.add_get("/health", health)
     runner = web.AppRunner(app)
     await runner.setup()
     await web.TCPSite(runner,"0.0.0.0",PORT).start()
+    logging.info("Web panel listening on 0.0.0.0:%s; health endpoint /health", PORT)
     try:
         await bot.start(TOKEN)
     finally:
