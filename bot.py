@@ -11,10 +11,10 @@ import yt_dlp
 
 logging.basicConfig(level=logging.INFO)
 TOKEN = os.environ["DISCORD_TOKEN"]
-PASSWORD = os.environ["PANEL_PASSWORD"]
+PASSWORD = os.getenv("PANEL_PASSWORD", "")
 if len(PASSWORD) < 16:
-    raise RuntimeError("PANEL_PASSWORD must contain at least 16 characters")
-GUILD = int(os.environ["DISCORD_GUILD_ID"])
+    logging.warning("Panel locked: configure PANEL_PASSWORD (minimum 16 characters)")
+GUILD = int(os.getenv("DISCORD_GUILD_ID") or "0")
 PORT = int(os.getenv("PORT", os.getenv("SERVER_PORT", "8080")))
 bot = discord.Client(intents=discord.Intents(guilds=True, voice_states=True))
 queue = deque()
@@ -33,10 +33,21 @@ def resolve(query):
         item = data["entries"][0]
         return item["url"]
 
+def configured_guild():
+    if GUILD:
+        return bot.get_guild(GUILD)
+    return bot.guilds[0] if len(bot.guilds) == 1 else None
+
+@bot.event
+async def on_ready():
+    logging.info("Discord connected: %s", bot.user)
+    if not GUILD:
+        logging.info("Automatic server selection enabled (exactly one server required)")
+
 async def advance():
     global current, error
     async with lock:
-        guild = bot.get_guild(GUILD)
+        guild = configured_guild()
         vc = guild.voice_client if guild else None
         if not vc or not vc.is_connected() or vc.is_playing() or vc.is_paused():
             return
@@ -65,6 +76,8 @@ async def spotify_tracks(link):
     match = re.fullmatch(r"https://open\.spotify\.com/playlist/([A-Za-z0-9]+)(?:\?[^#]*)?", link)
     if not match:
         raise ValueError("Enlace de playlist inválido")
+    if not os.getenv("SPOTIFY_CLIENT_ID") or not os.getenv("SPOTIFY_CLIENT_SECRET"):
+        raise ValueError("Configura SPOTIFY_CLIENT_ID y SPOTIFY_CLIENT_SECRET para importar Spotify")
     async with ClientSession(timeout=ClientTimeout(total=30)) as session:
         async with session.post("https://accounts.spotify.com/api/token", data={"grant_type":"client_credentials"}, auth=__import__("aiohttp").BasicAuth(os.environ["SPOTIFY_CLIENT_ID"], os.environ["SPOTIFY_CLIENT_SECRET"])) as response:
             response.raise_for_status()
@@ -88,6 +101,8 @@ async def spotify_tracks(link):
 async def auth(request, handler):
     if request.path == "/health":
         return await handler(request)
+    if len(PASSWORD) < 16:
+        return web.Response(status=503, text="Panel bloqueado: configura PANEL_PASSWORD en FadeHost.")
     import base64
     expected = "Basic " + base64.b64encode(("admin:" + PASSWORD).encode()).decode()
     if not secrets.compare_digest(request.headers.get("Authorization", ""), expected):
