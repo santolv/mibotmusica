@@ -29,13 +29,29 @@ generation = 0
 error = ""
 loop = None
 
+# Public, authorized streams only. No account cookies or login required.
 def resolve(query):
-    with yt_dlp.YoutubeDL({"format": "bestaudio/best", "quiet": True,
-                           "noplaylist": True, "socket_timeout": 15,
-                           "extractor_retries": 1, "retries": 1}) as ydl:
-        data = ydl.extract_info("ytsearch1:" + query, download=False)
-        item = data["entries"][0]
-        return item["url"]
+    options = {"format": "bestaudio/best", "quiet": True,
+               "noplaylist": True, "socket_timeout": 8,
+               "extractor_retries": 0, "retries": 0}
+    # Prefer SoundCloud on hosted servers to avoid repeated YouTube challenges.
+    failures = []
+    for provider, prefix in (("SoundCloud", "scsearch1:"), ("YouTube", "ytsearch1:")):
+        try:
+            with yt_dlp.YoutubeDL(options) as ydl:
+                result = ydl.extract_info(prefix + query, download=False)
+                for item in (result or {}).get("entries", []):
+                    if item and item.get("url") and not item.get("is_preview") and not item.get("has_drm"):
+                        if item.get("availability") in ("private", "premium_only", "subscriber_only", "needs_auth"):
+                            continue
+                        if provider == "SoundCloud" and (item.get("policy") in ("BLOCK", "SNIP") or item.get("access") in ("blocked", "preview")):
+                            continue
+                        logging.info("Audio source selected: %s", provider)
+                        return item["url"]
+        except Exception as exc:
+            logging.warning("Audio source %s unavailable: %s", provider, type(exc).__name__)
+            failures.append(provider)
+    raise ValueError("No hay audio accesible sin iniciar sesión en SoundCloud ni YouTube.")
 
 def configured_guild():
     if GUILD:
@@ -117,7 +133,9 @@ async def advance():
         if not shutil.which("ffmpeg"):
             error = "FFmpeg no está instalado en FadeHost"
             return
-        while queue:
+        attempts = 0
+        while queue and attempts < 3:
+            attempts += 1
             track = queue.popleft()
             try:
                 url = await asyncio.wait_for(asyncio.to_thread(resolve, track), 45)
@@ -133,9 +151,11 @@ async def advance():
                 current = track
                 error = ""
                 return
-            except Exception:
-                logging.exception("Could not play track")
-                error = "No se pudo reproducir: " + track
+            except Exception as exc:
+                logging.warning("Could not play track: %s", type(exc).__name__)
+                error = "No se pudo reproducir: " + track + ". No hay una fuente accesible o ha fallado la conexión."
+        if queue:
+            error += " Cola conservada; usa /retry para continuar."
 
 async def spotify_tracks(link):
     match = re.fullmatch(r"https://open\.spotify\.com/playlist/([A-Za-z0-9]+)(?:\?[^#]*)?", link)
@@ -314,6 +334,17 @@ async def slash_skip(interaction: discord.Interaction):
 @tree.command(name="leave", description="Desconecta el bot y vacía la cola")
 async def slash_leave(interaction: discord.Interaction):
     await discord_control(interaction, "leave")
+
+@tree.command(name="retry", description="Reintenta continuar la cola pendiente")
+async def slash_retry(interaction: discord.Interaction):
+    guild = configured_guild()
+    vc = guild.voice_client if guild else None
+    voice = getattr(interaction.user, "voice", None)
+    if not guild or interaction.guild_id != guild.id or not vc or not voice or voice.channel != vc.channel:
+        await interaction.response.send_message("Entra en el canal del bot.", ephemeral=True)
+        return
+    await interaction.response.send_message("Reintentando cola pendiente.", ephemeral=True)
+    asyncio.create_task(advance())
 
 @tree.command(name="queue", description="Muestra la canción, cola y errores")
 async def slash_queue(interaction: discord.Interaction):
