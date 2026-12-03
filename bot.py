@@ -1,0 +1,181 @@
+import asyncio
+import os
+import secrets
+import re
+import logging
+from collections import deque
+from urllib.parse import urlparse
+import discord
+from aiohttp import web, ClientSession, ClientTimeout
+import yt_dlp
+
+logging.basicConfig(level=logging.INFO)
+TOKEN = os.environ["DISCORD_TOKEN"]
+PASSWORD = os.environ["PANEL_PASSWORD"]
+if len(PASSWORD) < 16:
+    raise RuntimeError("PANEL_PASSWORD must contain at least 16 characters")
+GUILD = int(os.environ["DISCORD_GUILD_ID"])
+PORT = int(os.getenv("PORT", os.getenv("SERVER_PORT", "8080")))
+bot = discord.Client(intents=discord.Intents(guilds=True, voice_states=True))
+queue = deque()
+current = None
+volume = 0.5
+lock = asyncio.Lock()
+generation = 0
+error = ""
+loop = None
+
+def resolve(query):
+    with yt_dlp.YoutubeDL({"format": "bestaudio/best", "quiet": True,
+                           "noplaylist": True, "socket_timeout": 15,
+                           "extractor_retries": 1, "retries": 1}) as ydl:
+        data = ydl.extract_info("ytsearch1:" + query, download=False)
+        item = data["entries"][0]
+        return item["url"]
+
+async def advance():
+    global current, error
+    async with lock:
+        guild = bot.get_guild(GUILD)
+        vc = guild.voice_client if guild else None
+        if not vc or not vc.is_connected() or vc.is_playing() or vc.is_paused():
+            return
+        current = None
+        while queue:
+            track = queue.popleft()
+            try:
+                url = await asyncio.wait_for(asyncio.to_thread(resolve, track), 45)
+                source = discord.FFmpegPCMAudio(url, before_options="-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5", options="-vn")
+                source = discord.PCMVolumeTransformer(source, volume=volume)
+                epoch = generation
+                def finished(exc):
+                    if exc:
+                        logging.warning("Playback failed: %s", exc)
+                    if epoch == generation:
+                        asyncio.run_coroutine_threadsafe(advance(), loop)
+                vc.play(source, after=finished)
+                current = track
+                error = ""
+                return
+            except Exception:
+                logging.exception("Could not play track")
+                error = "No se pudo reproducir: " + track
+
+async def spotify_tracks(link):
+    match = re.fullmatch(r"https://open\.spotify\.com/playlist/([A-Za-z0-9]+)(?:\?[^#]*)?", link)
+    if not match:
+        raise ValueError("Enlace de playlist inválido")
+    async with ClientSession(timeout=ClientTimeout(total=30)) as session:
+        async with session.post("https://accounts.spotify.com/api/token", data={"grant_type":"client_credentials"}, auth=__import__("aiohttp").BasicAuth(os.environ["SPOTIFY_CLIENT_ID"], os.environ["SPOTIFY_CLIENT_SECRET"])) as response:
+            response.raise_for_status()
+            token = (await response.json())["access_token"]
+        url = "https://api.spotify.com/v1/playlists/" + match.group(1) + "/items"
+        tracks = []
+        while url and len(tracks) < 500:
+            if urlparse(url).netloc != "api.spotify.com":
+                raise ValueError("Invalid Spotify pagination")
+            async with session.get(url, headers={"Authorization":"Bearer " + token}) as response:
+                response.raise_for_status()
+                data = await response.json()
+            for row in data.get("items", []):
+                t = row.get("item") or row.get("track")
+                if t and t.get("name") and t.get("artists") and not t.get("is_local"):
+                    tracks.append(t["name"] + " " + " ".join(a["name"] for a in t["artists"]))
+            url = data.get("next")
+        return tracks[:500]
+
+@web.middleware
+async def auth(request, handler):
+    if request.path == "/health":
+        return await handler(request)
+    import base64
+    expected = "Basic " + base64.b64encode(("admin:" + PASSWORD).encode()).decode()
+    if not secrets.compare_digest(request.headers.get("Authorization", ""), expected):
+        return web.Response(status=401, headers={"WWW-Authenticate": 'Basic realm="Music Bot"'})
+    if request.method == "POST" and request.content_type != "application/json":
+        return web.Response(status=415)
+    response = await handler(request)
+    response.headers["Cache-Control"] = "no-store"
+    return response
+
+async def status(request):
+    guild = bot.get_guild(GUILD)
+    vc = guild.voice_client if guild else None
+    return web.json_response({"ready":bot.is_ready(), "invite":discord.utils.oauth_url(bot.user.id, permissions=discord.Permissions(connect=True,speak=True,view_channel=True), scopes=("bot",)) if bot.user else None, "channels":[{"id":str(c.id),"name":c.name} for c in guild.voice_channels] if guild else [], "channel":str(vc.channel.id) if vc and vc.channel else None, "current":current, "queue":list(queue), "paused":bool(vc and vc.is_paused()), "volume":volume, "error":error})
+
+async def action(request):
+    global volume, generation, current
+    guild = bot.get_guild(GUILD)
+    if not guild:
+        return web.json_response({"error":"Invita el bot al servidor configurado"},status=409)
+    data = await request.json()
+    cmd = data.get("action")
+    try:
+        if cmd == "import":
+            tracks = await spotify_tracks(str(data.get("url","")))
+            async with lock:
+                queue.extend(tracks[:max(0,500-len(queue))])
+        else:
+            async with lock:
+                vc = guild.voice_client
+                if cmd == "join":
+                    channel = guild.get_channel(int(data["channel"]))
+                    if not isinstance(channel, discord.VoiceChannel):
+                        raise ValueError("Canal inválido")
+                    if vc:
+                        await vc.move_to(channel)
+                    else:
+                        await channel.connect(self_deaf=True, timeout=20)
+                elif cmd == "add":
+                    query = str(data.get("query","")).strip()
+                    if not query or len(query)>200 or len(queue)>=500:
+                        raise ValueError("Búsqueda inválida o cola llena")
+                    queue.append(query)
+                elif cmd == "shuffle":
+                    import random
+                    items = list(queue)
+                    random.shuffle(items)
+                    queue.clear()
+                    queue.extend(items)
+                elif cmd == "clear":
+                    queue.clear()
+                elif cmd == "volume":
+                    volume = max(0,min(1,float(data["value"])))
+                    if vc and isinstance(vc.source, discord.PCMVolumeTransformer):
+                        vc.source.volume = volume
+                elif cmd == "leave":
+                    generation += 1
+                    if vc:
+                        await vc.disconnect(force=True)
+                    current = None
+                elif cmd in ("pause","resume","skip"):
+                    if vc:
+                        {"pause":vc.pause,"resume":vc.resume,"skip":vc.stop}[cmd]()
+                else:
+                    raise ValueError("Acción desconocida")
+        if cmd in ("join","add","import","skip"):
+            asyncio.create_task(advance())
+        return web.json_response({"ok":True})
+    except Exception as exc:
+        logging.warning("Action %s failed: %s", cmd, type(exc).__name__)
+        return web.json_response({"error":str(exc) if isinstance(exc, ValueError) else "Error de conexión o proveedor; consulta los logs"},status=400)
+
+async def main():
+    global loop
+    loop = asyncio.get_running_loop()
+    app = web.Application(middlewares=[auth], client_max_size=16384)
+    app.router.add_get("/", lambda r: web.FileResponse(os.path.join(os.path.dirname(__file__),"index.html")))
+    app.router.add_get("/api/status",status)
+    app.router.add_post("/api/action",action)
+    app.router.add_get("/health",lambda r:web.Response(text="ok"))
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner,"0.0.0.0",PORT).start()
+    try:
+        await bot.start(TOKEN)
+    finally:
+        await runner.cleanup()
+        await bot.close()
+
+if __name__ == "__main__":
+    asyncio.run(main())
