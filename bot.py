@@ -6,6 +6,8 @@ import logging
 from collections import deque
 from urllib.parse import urlparse
 import discord
+from discord import app_commands
+import shutil
 from aiohttp import web, ClientSession, ClientTimeout
 import yt_dlp
 
@@ -17,6 +19,8 @@ if len(PASSWORD) < 16:
 GUILD = int(os.getenv("DISCORD_GUILD_ID") or "0")
 PORT = int(os.getenv("PORT", os.getenv("SERVER_PORT", "8080")))
 bot = discord.Client(intents=discord.Intents(guilds=True, voice_states=True))
+tree = app_commands.CommandTree(bot)
+synced = set()
 queue = deque()
 current = None
 volume = 0.5
@@ -41,8 +45,24 @@ def configured_guild():
 @bot.event
 async def on_ready():
     logging.info("Discord connected: %s", bot.user)
-    if not GUILD:
-        logging.info("Automatic server selection enabled (exactly one server required)")
+    guild = configured_guild()
+    if guild and guild.id not in synced:
+        await sync_commands(guild)
+    logging.info("FFmpeg available: %s", bool(shutil.which("ffmpeg")))
+
+async def sync_commands(guild):
+    try:
+        tree.copy_global_to(guild=guild)
+        commands = await tree.sync(guild=guild)
+        synced.add(guild.id)
+        logging.info("Registered %s Discord commands in %s", len(commands), guild.id)
+    except Exception:
+        logging.exception("Discord command registration failed")
+
+@bot.event
+async def on_guild_join(guild):
+    if configured_guild() == guild:
+        await sync_commands(guild)
 
 async def advance():
     global current, error
@@ -52,6 +72,9 @@ async def advance():
         if not vc or not vc.is_connected() or vc.is_playing() or vc.is_paused():
             return
         current = None
+        if not shutil.which("ffmpeg"):
+            error = "FFmpeg no está instalado en FadeHost"
+            return
         while queue:
             track = queue.popleft()
             try:
@@ -116,7 +139,7 @@ async def auth(request, handler):
 async def status(request):
     guild = configured_guild()
     vc = guild.voice_client if guild else None
-    return web.json_response({"ready":bot.is_ready(), "invite":discord.utils.oauth_url(bot.user.id, permissions=discord.Permissions(connect=True,speak=True,view_channel=True), scopes=("bot",)) if bot.user else None, "channels":[{"id":str(c.id),"name":c.name} for c in guild.voice_channels] if guild else [], "channel":str(vc.channel.id) if vc and vc.channel else None, "current":current, "queue":list(queue), "paused":bool(vc and vc.is_paused()), "volume":volume, "error":error})
+    return web.json_response({"ready":bot.is_ready(), "invite":discord.utils.oauth_url(bot.user.id, permissions=discord.Permissions(connect=True,speak=True,view_channel=True), scopes=("bot","applications.commands")) if bot.user else None, "channels":[{"id":str(c.id),"name":c.name} for c in guild.voice_channels] if guild else [], "channel":str(vc.channel.id) if vc and vc.channel else None, "current":current, "queue":list(queue), "paused":bool(vc and vc.is_paused()), "volume":volume, "error":error})
 
 async def action(request):
     global volume, generation, current
@@ -175,6 +198,93 @@ async def action(request):
         logging.warning("Action %s failed: %s", cmd, type(exc).__name__)
         return web.json_response({"error":str(exc) if isinstance(exc, ValueError) else "Error de conexión o proveedor; consulta los logs"},status=400)
 
+async def discord_control(interaction, cmd, **data):
+    guild = configured_guild()
+    if not guild or interaction.guild_id != guild.id:
+        await interaction.response.send_message("Servidor no configurado.", ephemeral=True)
+        return
+    member = interaction.user
+    voice = getattr(member, "voice", None)
+    if not voice or not isinstance(voice.channel, discord.VoiceChannel):
+        await interaction.response.send_message("Entra primero en un canal de voz.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    try:
+        if cmd in ("play", "playlist", "join"):
+            tracks = await spotify_tracks(data["link"]) if cmd == "playlist" else ([data["query"].strip()] if cmd == "play" else [])
+            async with lock:
+                vc = guild.voice_client
+                if vc and vc.channel != voice.channel:
+                    raise ValueError("Entra en el canal donde está el bot.")
+                if not vc:
+                    await voice.channel.connect(self_deaf=True, timeout=20)
+                if len(queue) + len(tracks) > 500:
+                    raise ValueError("Cola llena (máximo 500).")
+                queue.extend(tracks)
+            asyncio.create_task(advance())
+            await interaction.followup.send("Conectado." if cmd == "join" else f"Añadidas {len(tracks)} canciones. Usa /queue para ver el estado.")
+        else:
+            global current, generation
+            async with lock:
+                vc = guild.voice_client
+                if not vc or vc.channel != voice.channel:
+                    raise ValueError("Debes estar en el canal del bot.")
+                if cmd == "skip":
+                    vc.stop()
+                elif cmd == "pause":
+                    vc.pause()
+                elif cmd == "resume":
+                    vc.resume()
+                elif cmd == "leave":
+                    generation += 1
+                    queue.clear()
+                    current = None
+                    await vc.disconnect(force=True)
+            await interaction.followup.send("Acción realizada.")
+    except Exception as exc:
+        logging.exception("Discord command failed")
+        await interaction.followup.send(str(exc)[:300] if isinstance(exc, ValueError) else "Error de conexión o proveedor. Consulta la consola de FadeHost.")
+
+@tree.command(name="join", description="Conecta el bot a tu canal de voz")
+async def slash_join(interaction: discord.Interaction):
+    await discord_control(interaction, "join")
+
+@tree.command(name="play", description="Busca y añade una canción")
+async def slash_play(interaction: discord.Interaction, cancion: str):
+    if not cancion.strip() or len(cancion)>200:
+        await interaction.response.send_message("Nombre inválido.", ephemeral=True)
+        return
+    await discord_control(interaction, "play", query=cancion)
+
+@tree.command(name="playlist", description="Importa una playlist de Spotify")
+async def slash_playlist(interaction: discord.Interaction, enlace: str):
+    await discord_control(interaction, "playlist", link=enlace)
+
+@tree.command(name="pause", description="Pausa la música")
+async def slash_pause(interaction: discord.Interaction):
+    await discord_control(interaction, "pause")
+
+@tree.command(name="resume", description="Reanuda la música")
+async def slash_resume(interaction: discord.Interaction):
+    await discord_control(interaction, "resume")
+
+@tree.command(name="skip", description="Salta la canción")
+async def slash_skip(interaction: discord.Interaction):
+    await discord_control(interaction, "skip")
+
+@tree.command(name="leave", description="Desconecta el bot y vacía la cola")
+async def slash_leave(interaction: discord.Interaction):
+    await discord_control(interaction, "leave")
+
+@tree.command(name="queue", description="Muestra la canción, cola y errores")
+async def slash_queue(interaction: discord.Interaction):
+    guild = configured_guild()
+    if not guild or interaction.guild_id != guild.id:
+        await interaction.response.send_message("Servidor no configurado.", ephemeral=True)
+        return
+    preview = "\n".join(list(queue)[:8])
+    await interaction.response.send_message((f"Actual: {current or 'Ninguna'}\nCola: {len(queue)}\n{preview}\n{error}")[:1900], ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+
 async def index(request):
     return web.FileResponse(os.path.join(os.path.dirname(__file__), "index.html"))
 
@@ -191,8 +301,11 @@ async def main():
     app.router.add_get("/health", health)
     runner = web.AppRunner(app)
     await runner.setup()
-    await web.TCPSite(runner,"0.0.0.0",PORT).start()
-    logging.info("Web panel listening on 0.0.0.0:%s; health endpoint /health", PORT)
+    try:
+        await web.TCPSite(runner,"0.0.0.0",PORT).start()
+        logging.info("Web panel listening on 0.0.0.0:%s; health endpoint /health", PORT)
+    except OSError:
+        logging.exception("Web listener failed; Discord commands will remain available")
     try:
         await bot.start(TOKEN)
     finally:
