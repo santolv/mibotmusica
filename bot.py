@@ -64,6 +64,48 @@ async def on_guild_join(guild):
     if configured_guild() == guild:
         await sync_commands(guild)
 
+class DiagnosticVoiceClient(discord.VoiceClient):
+    async def on_voice_state_update(self, data):
+        logging.info("Voice gateway state received: channel=%s", data.get("channel_id"))
+        await super().on_voice_state_update(data)
+
+    async def on_voice_server_update(self, data):
+        logging.info("Voice gateway server update received: endpoint_available=%s", bool(data.get("endpoint")))
+        await super().on_voice_server_update(data)
+
+async def connect_voice(channel):
+    guild = channel.guild
+    me = guild.me
+    if me is None:
+        raise ValueError("Discord todavía no ha cargado los datos del bot.")
+    perms = channel.permissions_for(me)
+    logging.info("Voice preflight: guild=%s channel=%s view=%s connect=%s speak=%s members=%s limit=%s", guild.id, channel.id, perms.view_channel, perms.connect, perms.speak, len(channel.members), channel.user_limit)
+    if not perms.view_channel or not perms.connect or not perms.speak:
+        raise ValueError("Al bot le faltan permisos Ver canal, Conectar o Hablar en este canal.")
+    if channel.user_limit and len(channel.members) >= channel.user_limit and not perms.move_members and me not in channel.members:
+        raise ValueError("Canal lleno. Prueba otro canal de voz sin límite.")
+    existing = guild.voice_client
+    if existing and existing.is_connected():
+        if existing.channel != channel:
+            await existing.move_to(channel, timeout=60)
+        return existing
+    if existing:
+        await existing.disconnect(force=True)
+    for attempt in range(2):
+        try:
+            logging.info("Voice connection attempt %s/2", attempt+1)
+            vc = await channel.connect(cls=DiagnosticVoiceClient, self_deaf=True, timeout=45, reconnect=False)
+            logging.info("Voice connection established")
+            return vc
+        except asyncio.TimeoutError:
+            logging.warning("Voice handshake timeout on attempt %s", attempt+1)
+            stale = guild.voice_client
+            if stale:
+                await stale.disconnect(force=True)
+            if attempt == 0:
+                await asyncio.sleep(3)
+    raise ValueError("Discord no completó la conexión de voz tras dos intentos. Revisa los permisos, prueba otro canal y consulta en FadeHost las líneas Voice gateway state/server update.")
+
 async def advance():
     global current, error
     async with lock:
@@ -160,10 +202,7 @@ async def action(request):
                     channel = guild.get_channel(int(data["channel"]))
                     if not isinstance(channel, discord.VoiceChannel):
                         raise ValueError("Canal inválido")
-                    if vc:
-                        await vc.move_to(channel)
-                    else:
-                        await channel.connect(self_deaf=True, timeout=20)
+                    await connect_voice(channel)
                 elif cmd == "add":
                     query = str(data.get("query","")).strip()
                     if not query or len(query)>200 or len(queue)>=500:
@@ -214,10 +253,10 @@ async def discord_control(interaction, cmd, **data):
             tracks = await spotify_tracks(data["link"]) if cmd == "playlist" else ([data["query"].strip()] if cmd == "play" else [])
             async with lock:
                 vc = guild.voice_client
-                if vc and vc.channel != voice.channel:
+                if vc and vc.is_connected() and vc.channel != voice.channel:
                     raise ValueError("Entra en el canal donde está el bot.")
-                if not vc:
-                    await voice.channel.connect(self_deaf=True, timeout=20)
+                if not vc or not vc.is_connected():
+                    await connect_voice(voice.channel)
                 if len(queue) + len(tracks) > 500:
                     raise ValueError("Cola llena (máximo 500).")
                 queue.extend(tracks)
