@@ -29,29 +29,30 @@ generation = 0
 error = ""
 loop = None
 
-# Public, authorized streams only. No account cookies or login required.
+# Public, authorized streams only. Never request DRM formats or login cookies.
 def resolve(query):
     options = {"format": "bestaudio/best", "quiet": True,
-               "noplaylist": True, "socket_timeout": 8,
-               "extractor_retries": 0, "retries": 0}
-    # Prefer SoundCloud on hosted servers to avoid repeated YouTube challenges.
-    failures = []
-    for provider, prefix in (("SoundCloud", "scsearch1:"), ("YouTube", "ytsearch1:")):
+               "noplaylist": True, "socket_timeout": 5,
+               "extractor_retries": 0, "retries": 0,
+               "ignoreerrors": True, "lazy_playlist": True}
+    for provider, prefix in (("SoundCloud", "scsearch5:"), ("YouTube", "ytsearch1:")):
         try:
             with yt_dlp.YoutubeDL(options) as ydl:
                 result = ydl.extract_info(prefix + query, download=False)
                 for item in (result or {}).get("entries", []):
-                    if item and item.get("url") and not item.get("is_preview") and not item.get("has_drm"):
-                        if item.get("availability") in ("private", "premium_only", "subscriber_only", "needs_auth"):
-                            continue
-                        if provider == "SoundCloud" and (item.get("policy") in ("BLOCK", "SNIP") or item.get("access") in ("blocked", "preview")):
-                            continue
-                        logging.info("Audio source selected: %s", provider)
-                        return item["url"]
+                    if not item or not item.get("url"):
+                        continue
+                    if item.get("is_preview") or item.get("has_drm"):
+                        continue
+                    if item.get("availability") in ("private", "premium_only", "subscriber_only", "needs_auth"):
+                        continue
+                    if item.get("policy") in ("BLOCK", "SNIP") or item.get("access") in ("blocked", "preview"):
+                        continue
+                    logging.info("Audio source selected: %s; title=%s", provider, item.get("title", "unknown"))
+                    return item["url"]
         except Exception as exc:
             logging.warning("Audio source %s unavailable: %s", provider, type(exc).__name__)
-            failures.append(provider)
-    raise ValueError("No hay audio accesible sin iniciar sesión en SoundCloud ni YouTube.")
+    raise ValueError("No se encontró una versión accesible sin iniciar sesión.")
 
 def configured_guild():
     if GUILD:
@@ -153,7 +154,7 @@ async def advance():
                 return
             except Exception as exc:
                 logging.warning("Could not play track: %s", type(exc).__name__)
-                error = "No se pudo reproducir: " + track + ". No hay una fuente accesible o ha fallado la conexión."
+                error = "No se pudo reproducir: " + track + ". " + (str(exc) if isinstance(exc, ValueError) else "Error de conexión o reproducción.")
         if queue:
             error += " Cola conservada; usa /retry para continuar."
 
