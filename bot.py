@@ -233,7 +233,9 @@ def make_pcm(url=None, tone=False):
 
 class MeasuredOpus(discord.FFmpegOpusAudio):
     def __init__(self, url, *, before_options, options):
-        super().__init__(url, codec="libopus", bitrate=96,
+        # discord.py 2.7.1 interprets explicit "libopus" as stream copy.
+        # None forces actual libopus encoding, required for PCM/MP3/AAC and volume filters.
+        super().__init__(url, codec=None, bitrate=96,
                          before_options=before_options, options=options)
         self.frames = 0
         self.audio_bytes = 0
