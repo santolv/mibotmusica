@@ -1,4 +1,8 @@
 import asyncio
+import array
+import math
+import sys
+import time
 import os
 import secrets
 import re
@@ -35,11 +39,24 @@ def resolve(query):
                "noplaylist": True, "socket_timeout": 5,
                "extractor_retries": 0, "retries": 0,
                "ignoreerrors": True, "lazy_playlist": True}
-    for provider, prefix in (("SoundCloud", "scsearch5:"), ("YouTube", "ytsearch1:")):
+    # Match the local diagnostic: accept a public SoundCloud track URL or search.
+    if query.startswith(("http://", "https://")):
+        host = urlparse(query).hostname or ""
+        if host == "soundcloud.com" or host.endswith(".soundcloud.com"):
+            targets = (("SoundCloud", query),)
+        elif host in ("youtube.com", "www.youtube.com", "m.youtube.com", "youtu.be"):
+            targets = (("YouTube", query),)
+        else:
+            raise ValueError("Solo se admiten enlaces públicos de SoundCloud o YouTube.")
+    else:
+        targets = (("SoundCloud", "scsearch5:" + query), ("YouTube", "ytsearch1:" + query))
+    started = time.monotonic()
+    for provider, target in targets:
         try:
             with yt_dlp.YoutubeDL(options) as ydl:
-                result = ydl.extract_info(prefix + query, download=False)
-                for item in (result or {}).get("entries", []):
+                result = ydl.extract_info(target, download=False)
+                candidates = result.get("entries", []) if result and "entries" in result else [result]
+                for item in candidates:
                     if not item or not item.get("url"):
                         continue
                     if item.get("is_preview") or item.get("has_drm"):
@@ -48,8 +65,12 @@ def resolve(query):
                         continue
                     if item.get("policy") in ("BLOCK", "SNIP") or item.get("access") in ("blocked", "preview"):
                         continue
-                    logging.info("Audio source selected: %s; title=%s", provider, item.get("title", "unknown"))
-                    return item["url"]
+                    if urlparse(item["url"]).scheme not in ("http", "https"):
+                        continue
+                    logging.info("Audio source selected: %s; title=%s; duration=%s; format=%s; search=%.2fs",
+                                 provider, item.get("title", "unknown"), item.get("duration"),
+                                 item.get("acodec"), time.monotonic() - started)
+                    return item["url"], item.get("title") or query
         except Exception as exc:
             logging.warning("Audio source %s unavailable: %s", provider, type(exc).__name__)
     raise ValueError("No se encontró una versión accesible sin iniciar sesión.")
@@ -123,6 +144,100 @@ async def connect_voice(channel):
                 await asyncio.sleep(3)
     raise ValueError("Discord no completó la conexión de voz tras dos intentos. Revisa los permisos, prueba otro canal y consulta en FadeHost las líneas Voice gateway state/server update.")
 
+# Discord consumes exactly 20 ms of signed 16-bit stereo PCM at 48 kHz
+# (3840 bytes per frame). Measure the actual frames passed to its player,
+# after applying volume, rather than assuming an opened FFmpeg process works.
+class MeasuredPCM(discord.PCMVolumeTransformer):
+    def __init__(self, source, volume):
+        super().__init__(source, volume=volume)
+        self.frames = 0
+        self.peak = 0
+        self.squares = 0
+        self.samples = 0
+        self.started = time.monotonic()
+        self.intentional_stop = False
+
+    def read(self):
+        data = super().read()
+        if not data:
+            return b""
+        if len(data) != 3840:
+            raise RuntimeError(f"Trama PCM incompleta: {len(data)} bytes")
+        samples = array.array("h", data)
+        if sys.byteorder != "little":
+            samples.byteswap()
+        self.peak = max(self.peak, max(map(abs, samples)))
+        self.squares += sum(x*x for x in samples)
+        self.samples += len(samples)
+        self.frames += 1
+        if self.frames == 1:
+            logging.info("PCM first frame in %.2fs; 48000 Hz stereo s16le", time.monotonic() - self.started)
+        if self.frames % 250 == 0:
+            logging.info("PCM supplied to Discord player: %.1fs; peak=%.2f%%; rms=%.2f%%",
+                         self.frames / 50, self.peak / 32768 * 100, self.rms_percent)
+        return data
+
+    @property
+    def rms_percent(self):
+        return math.sqrt(self.squares / self.samples) / 32768 * 100 if self.samples else 0.0
+
+
+def make_pcm(url=None, tone=False):
+    # Same input options, audio mapping and PCM format as the successful PC test.
+    # FFmpegPCMAudio sets -f s16le -ar 48000 -ac 2 itself.
+    before = "-nostdin -rw_timeout 15000000 -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+    if tone:
+        before = "-nostdin -f lavfi"
+        url = "sine=frequency=440:sample_rate=48000:duration=5"
+    raw = discord.FFmpegPCMAudio(url, before_options=before,
+                                options="-map 0:a:0 -vn -acodec pcm_s16le")
+    return MeasuredPCM(raw, volume=0.5 if tone else volume)
+
+
+async def playback_finished(epoch, source, title, exc):
+    global current, error
+    async with lock:
+        if epoch != generation:
+            return
+        current = None
+        if not source.intentional_stop:
+            if exc:
+                error = f"Error de audio ({title}): {type(exc).__name__}: {exc}"[:300]
+            elif not source.frames:
+                error = f"FFmpeg no entregó audio para {title}."
+            elif not source.peak:
+                error = f"Audio PCM silencioso para {title} (comprueba el volumen)."
+            if error:
+                logging.warning("%s", error)
+    await advance()
+
+
+def start_pcm(vc, source, title):
+    global generation, current, error
+    generation += 1
+    epoch = generation
+    def finished(exc):
+        logging.info("PCM finished: title=%s; seconds=%.2f; bytes=%s; peak=%.2f%%; rms=%.2f%%; stopped=%s; error=%s",
+                     title, source.frames / 50, source.frames * 3840, source.peak / 32768 * 100,
+                     source.rms_percent, source.intentional_stop, type(exc).__name__ if exc else "none")
+        if loop and not loop.is_closed():
+            asyncio.run_coroutine_threadsafe(playback_finished(epoch, source, title, exc), loop)
+    try:
+        vc.play(source, after=finished)
+    except Exception:
+        source.cleanup()
+        raise
+    current = title
+    error = ""
+    logging.info("Discord PCM playback started: %s", title)
+
+
+def stop_pcm(vc):
+    if isinstance(vc.source, MeasuredPCM):
+        vc.source.intentional_stop = True
+    vc.stop()
+
+
 async def advance():
     global current, error
     async with lock:
@@ -139,21 +254,12 @@ async def advance():
             attempts += 1
             track = queue.popleft()
             try:
-                url = await asyncio.wait_for(asyncio.to_thread(resolve, track), 45)
-                source = discord.FFmpegPCMAudio(url, before_options="-nostdin -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5", options="-vn")
-                source = discord.PCMVolumeTransformer(source, volume=volume)
-                epoch = generation
-                def finished(exc):
-                    if exc:
-                        logging.warning("Playback failed: %s", exc)
-                    if epoch == generation:
-                        asyncio.run_coroutine_threadsafe(advance(), loop)
-                vc.play(source, after=finished)
-                current = track
-                error = ""
+                url, title = await asyncio.wait_for(asyncio.to_thread(resolve, track), 45)
+                source = make_pcm(url)
+                start_pcm(vc, source, title)
                 return
             except Exception as exc:
-                logging.warning("Could not play track: %s", type(exc).__name__)
+                logging.exception("Could not play track: %s", type(exc).__name__)
                 error = "No se pudo reproducir: " + track + ". " + (str(exc) if isinstance(exc, ValueError) else "Error de conexión o reproducción.")
         if queue:
             error += " Cola conservada; usa /retry para continuar."
@@ -248,7 +354,7 @@ async def action(request):
                     current = None
                 elif cmd in ("pause","resume","skip"):
                     if vc:
-                        {"pause":vc.pause,"resume":vc.resume,"skip":vc.stop}[cmd]()
+                        {"pause":vc.pause,"resume":vc.resume,"skip":lambda: stop_pcm(vc)}[cmd]()
                 else:
                     raise ValueError("Acción desconocida")
         if cmd in ("join","add","import","skip"):
@@ -290,7 +396,7 @@ async def discord_control(interaction, cmd, **data):
                 if not vc or vc.channel != voice.channel:
                     raise ValueError("Debes estar en el canal del bot.")
                 if cmd == "skip":
-                    vc.stop()
+                    stop_pcm(vc)
                 elif cmd == "pause":
                     vc.pause()
                 elif cmd == "resume":
@@ -347,6 +453,32 @@ async def slash_retry(interaction: discord.Interaction):
     await interaction.response.send_message("Reintentando cola pendiente.", ephemeral=True)
     asyncio.create_task(advance())
 
+@tree.command(name="testaudio", description="Reproduce un tono local de 5 segundos para probar Discord")
+async def slash_testaudio(interaction: discord.Interaction):
+    guild = configured_guild()
+    voice = getattr(interaction.user, "voice", None)
+    if not guild or interaction.guild_id != guild.id or not voice or not isinstance(voice.channel, discord.VoiceChannel):
+        await interaction.response.send_message("Entra primero en un canal de voz del servidor configurado.", ephemeral=True)
+        return
+    await interaction.response.defer(ephemeral=True)
+    try:
+        async with lock:
+            vc = guild.voice_client
+            if vc and vc.is_connected() and vc.channel != voice.channel:
+                raise ValueError("Entra en el canal donde está el bot.")
+            if not vc or not vc.is_connected():
+                vc = await connect_voice(voice.channel)
+            if vc.is_playing() or vc.is_paused():
+                raise ValueError("Detén o salta la reproducción antes de probar el tono.")
+            if not shutil.which("ffmpeg"):
+                raise ValueError("FFmpeg no está disponible.")
+            start_pcm(vc, make_pcm(tone=True), "Prueba de audio local (440 Hz)")
+        await interaction.followup.send("Tono de prueba iniciado (5 segundos). ¿Lo escuchas? Revisa /queue y las líneas PCM de FadeHost.")
+    except Exception as exc:
+        logging.exception("Local audio test failed")
+        await interaction.followup.send(str(exc)[:300] if isinstance(exc, ValueError) else "Falló la prueba de audio. Revisa FadeHost.")
+
+
 @tree.command(name="queue", description="Muestra la canción, cola y errores")
 async def slash_queue(interaction: discord.Interaction):
     guild = configured_guild()
@@ -354,7 +486,11 @@ async def slash_queue(interaction: discord.Interaction):
         await interaction.response.send_message("Servidor no configurado.", ephemeral=True)
         return
     preview = "\n".join(list(queue)[:8])
-    await interaction.response.send_message((f"Actual: {current or 'Ninguna'}\nCola: {len(queue)}\n{preview}\n{error}")[:1900], ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+    vc = guild.voice_client
+    source = vc.source if vc else None
+    pcm = (f"\nPCM: {source.frames / 50:.1f} s | pico {source.peak / 32768 * 100:.1f}% | RMS {source.rms_percent:.1f}%"
+           if isinstance(source, MeasuredPCM) else "")
+    await interaction.response.send_message((f"Actual: {current or 'Ninguna'}\nCola: {len(queue)}\n{preview}{pcm}\n{error}")[:1900], ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 async def index(request):
     return web.FileResponse(os.path.join(os.path.dirname(__file__), "index.html"))
