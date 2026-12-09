@@ -11,6 +11,7 @@ from collections import deque
 from urllib.parse import urlparse
 import discord
 from discord import app_commands
+from discord.voice_state import VoiceConnectionState
 import shutil
 from aiohttp import web, ClientSession, ClientTimeout
 import yt_dlp
@@ -102,7 +103,41 @@ async def on_guild_join(guild):
     if configured_guild() == guild:
         await sync_commands(guild)
 
+# Observes the actual UDP send call in discord.py 2.7.1, without modifying
+# RTP packets, encryption, or the negotiated transport.
+class DiagnosticVoiceState(VoiceConnectionState):
+    def __init__(self, client):
+        super().__init__(client)
+        self.udp_sent = 0
+        self.udp_failed = 0
+        self.udp_bytes = 0
+        self.last_crypto_state = None
+
+    def send_packet(self, packet):
+        crypto = (self.dave_protocol_version, bool(self.can_encrypt), str(self.mode))
+        if crypto != self.last_crypto_state:
+            self.last_crypto_state = crypto
+            logging.info("Voice crypto: DAVE version=%s ready=%s transport=%s UDP port=%s",
+                         *crypto, self.voice_port)
+        try:
+            super().send_packet(packet)
+        except OSError as exc:
+            self.udp_failed += 1
+            if self.udp_failed <= 3 or self.udp_failed % 250 == 0:
+                logging.warning("Voice UDP send failed: port=%s failures=%s errno=%s",
+                                self.voice_port, self.udp_failed, exc.errno)
+            raise
+        self.udp_sent += 1
+        self.udp_bytes += len(packet)
+        if self.udp_sent == 1 or self.udp_sent % 250 == 0:
+            logging.info("Voice UDP accepted by local socket: packets=%s bytes=%s failures=%s port=%s",
+                         self.udp_sent, self.udp_bytes, self.udp_failed, self.voice_port)
+
+
 class DiagnosticVoiceClient(discord.VoiceClient):
+    def create_connection_state(self):
+        return DiagnosticVoiceState(self)
+
     async def on_voice_state_update(self, data):
         logging.info("Voice gateway state received: channel=%s", data.get("channel_id"))
         await super().on_voice_state_update(data)
@@ -133,7 +168,9 @@ async def connect_voice(channel):
         try:
             logging.info("Voice connection attempt %s/2", attempt+1)
             vc = await channel.connect(cls=DiagnosticVoiceClient, self_deaf=True, timeout=45, reconnect=False)
-            logging.info("Voice connection established")
+            logging.info("Voice connection established; discord.py=%s DAVE=%s ready=%s UDP port=%s",
+                         discord.__version__, vc._connection.dave_protocol_version,
+                         vc._connection.can_encrypt, vc._connection.voice_port)
             return vc
         except asyncio.TimeoutError:
             logging.warning("Voice handshake timeout on attempt %s", attempt+1)
@@ -194,6 +231,54 @@ def make_pcm(url=None, tone=False):
     return MeasuredPCM(raw, volume=0.5 if tone else volume)
 
 
+class MeasuredOpus(discord.FFmpegOpusAudio):
+    def __init__(self, url, *, before_options, options):
+        super().__init__(url, codec="libopus", bitrate=96,
+                         before_options=before_options, options=options)
+        self.frames = 0
+        self.audio_bytes = 0
+        self.started = time.monotonic()
+        self.intentional_stop = False
+
+    def read(self):
+        packet = super().read()
+        if packet:
+            self.frames += 1
+            self.audio_bytes += len(packet)
+            if self.frames == 1 or self.frames % 250 == 0:
+                logging.info("Opus supplied to Discord player: %.2fs; packets=%s bytes=%s",
+                             self.frames / 50, self.frames, self.audio_bytes)
+        return packet
+
+
+def make_opus(url=None, tone=False):
+    before = "-nostdin -rw_timeout 15000000 -reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5"
+    level = volume
+    if tone:
+        before = "-nostdin -f lavfi"
+        url = "sine=frequency=440:sample_rate=48000:duration=5"
+        level = 1.5  # audible test tone, still well below clipping
+    # FFmpegOpusAudio supplies 48 kHz stereo output and 20 ms frames.
+    return MeasuredOpus(url, before_options=before,
+                        options=f"-map 0:a:0 -vn -af volume={level:.3f} -frame_duration 20")
+
+
+async def ensure_voice_ready(vc):
+    # Do not transmit unencrypted media during an initial negotiated DAVE setup.
+    state = vc._connection
+    deadline = time.monotonic() + 10
+    while state.dave_protocol_version and not state.can_encrypt:
+        if not vc.is_connected() or time.monotonic() >= deadline:
+            raise ValueError("La sesión de cifrado DAVE no está lista; vuelve a conectar el bot.")
+        await asyncio.sleep(0.2)
+    voice = vc.guild.me.voice if vc.guild.me else None
+    if voice and (voice.mute or voice.self_mute or voice.suppress):
+        raise ValueError("El bot está silenciado o suprimido en Discord.")
+    logging.info("Voice ready for playback: DAVE=%s ready=%s server_muted=%s self_muted=%s",
+                 state.dave_protocol_version, state.can_encrypt,
+                 getattr(voice, "mute", None), getattr(voice, "self_mute", None))
+
+
 async def playback_finished(epoch, source, title, exc):
     global current, error
     async with lock:
@@ -205,21 +290,30 @@ async def playback_finished(epoch, source, title, exc):
                 error = f"Error de audio ({title}): {type(exc).__name__}: {exc}"[:300]
             elif not source.frames:
                 error = f"FFmpeg no entregó audio para {title}."
-            elif not source.peak:
+            elif isinstance(source, MeasuredPCM) and not source.peak:
                 error = f"Audio PCM silencioso para {title} (comprueba el volumen)."
             if error:
                 logging.warning("%s", error)
     await advance()
 
 
-def start_pcm(vc, source, title):
+def start_audio(vc, source, title):
     global generation, current, error
     generation += 1
     epoch = generation
+    state = vc._connection
+    sent_before, failed_before = state.udp_sent, state.udp_failed
+    bytes_before = state.udp_bytes
+    codec = "Opus" if source.is_opus() else "PCM"
     def finished(exc):
-        logging.info("PCM finished: title=%s; seconds=%.2f; bytes=%s; peak=%.2f%%; rms=%.2f%%; stopped=%s; error=%s",
-                     title, source.frames / 50, source.frames * 3840, source.peak / 32768 * 100,
-                     source.rms_percent, source.intentional_stop, type(exc).__name__ if exc else "none")
+        sent = state.udp_sent - sent_before
+        failed = state.udp_failed - failed_before
+        logging.info("Audio finished: codec=%s title=%s seconds=%.2f frames=%s UDP accepted=%s UDP bytes=%s UDP failed=%s stopped=%s error=%s",
+                     codec, title, source.frames / 50, source.frames, sent,
+                     state.udp_bytes - bytes_before, failed,
+                     source.intentional_stop, type(exc).__name__ if exc else "none")
+        if exc:
+            logging.error("Audio player exception: %s", exc)
         if loop and not loop.is_closed():
             asyncio.run_coroutine_threadsafe(playback_finished(epoch, source, title, exc), loop)
     try:
@@ -229,11 +323,11 @@ def start_pcm(vc, source, title):
         raise
     current = title
     error = ""
-    logging.info("Discord PCM playback started: %s", title)
+    logging.info("Discord %s playback started: %s", codec, title)
 
 
-def stop_pcm(vc):
-    if isinstance(vc.source, MeasuredPCM):
+def stop_audio(vc):
+    if isinstance(vc.source, (MeasuredPCM, MeasuredOpus)):
         vc.source.intentional_stop = True
     vc.stop()
 
@@ -255,8 +349,9 @@ async def advance():
             track = queue.popleft()
             try:
                 url, title = await asyncio.wait_for(asyncio.to_thread(resolve, track), 45)
-                source = make_pcm(url)
-                start_pcm(vc, source, title)
+                await ensure_voice_ready(vc)
+                source = make_opus(url)
+                start_audio(vc, source, title)
                 return
             except Exception as exc:
                 logging.exception("Could not play track: %s", type(exc).__name__)
@@ -347,6 +442,8 @@ async def action(request):
                     volume = max(0,min(1,float(data["value"])))
                     if vc and isinstance(vc.source, discord.PCMVolumeTransformer):
                         vc.source.volume = volume
+                    elif vc and isinstance(vc.source, MeasuredOpus):
+                        logging.info("Opus volume %.2f will apply to the next track", volume)
                 elif cmd == "leave":
                     generation += 1
                     if vc:
@@ -354,7 +451,7 @@ async def action(request):
                     current = None
                 elif cmd in ("pause","resume","skip"):
                     if vc:
-                        {"pause":vc.pause,"resume":vc.resume,"skip":lambda: stop_pcm(vc)}[cmd]()
+                        {"pause":vc.pause,"resume":vc.resume,"skip":lambda: stop_audio(vc)}[cmd]()
                 else:
                     raise ValueError("Acción desconocida")
         if cmd in ("join","add","import","skip"):
@@ -396,7 +493,7 @@ async def discord_control(interaction, cmd, **data):
                 if not vc or vc.channel != voice.channel:
                     raise ValueError("Debes estar en el canal del bot.")
                 if cmd == "skip":
-                    stop_pcm(vc)
+                    stop_audio(vc)
                 elif cmd == "pause":
                     vc.pause()
                 elif cmd == "resume":
@@ -453,8 +550,9 @@ async def slash_retry(interaction: discord.Interaction):
     await interaction.response.send_message("Reintentando cola pendiente.", ephemeral=True)
     asyncio.create_task(advance())
 
-@tree.command(name="testaudio", description="Reproduce un tono local de 5 segundos para probar Discord")
-async def slash_testaudio(interaction: discord.Interaction):
+@tree.command(name="testaudio", description="Prueba un tono local en Opus o PCM durante 5 segundos")
+@app_commands.describe(pcm="True para comparar con el codificador PCM anterior; False usa Opus")
+async def slash_testaudio(interaction: discord.Interaction, pcm: bool = False):
     guild = configured_guild()
     voice = getattr(interaction.user, "voice", None)
     if not guild or interaction.guild_id != guild.id or not voice or not isinstance(voice.channel, discord.VoiceChannel):
@@ -472,8 +570,11 @@ async def slash_testaudio(interaction: discord.Interaction):
                 raise ValueError("Detén o salta la reproducción antes de probar el tono.")
             if not shutil.which("ffmpeg"):
                 raise ValueError("FFmpeg no está disponible.")
-            start_pcm(vc, make_pcm(tone=True), "Prueba de audio local (440 Hz)")
-        await interaction.followup.send("Tono de prueba iniciado (5 segundos). ¿Lo escuchas? Revisa /queue y las líneas PCM de FadeHost.")
+            await ensure_voice_ready(vc)
+            codec = "PCM" if pcm else "Opus"
+            source = make_pcm(tone=True) if pcm else make_opus(tone=True)
+            start_audio(vc, source, f"Prueba de audio local (440 Hz, {codec})")
+        await interaction.followup.send(f"Tono {codec} iniciado (5 segundos). Revisa /queue y los registros Voice UDP y Audio finished.")
     except Exception as exc:
         logging.exception("Local audio test failed")
         await interaction.followup.send(str(exc)[:300] if isinstance(exc, ValueError) else "Falló la prueba de audio. Revisa FadeHost.")
@@ -488,9 +589,15 @@ async def slash_queue(interaction: discord.Interaction):
     preview = "\n".join(list(queue)[:8])
     vc = guild.voice_client
     source = vc.source if vc else None
-    pcm = (f"\nPCM: {source.frames / 50:.1f} s | pico {source.peak / 32768 * 100:.1f}% | RMS {source.rms_percent:.1f}%"
-           if isinstance(source, MeasuredPCM) else "")
-    await interaction.response.send_message((f"Actual: {current or 'Ninguna'}\nCola: {len(queue)}\n{preview}{pcm}\n{error}")[:1900], ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
+    diagnostic = ""
+    if isinstance(source, MeasuredPCM):
+        diagnostic = f"\nPCM: {source.frames / 50:.1f} s | pico {source.peak / 32768 * 100:.1f}%"
+    elif isinstance(source, MeasuredOpus):
+        diagnostic = f"\nOpus: {source.frames / 50:.1f} s | paquetes {source.frames}"
+    if isinstance(vc, DiagnosticVoiceClient):
+        state = vc._connection
+        diagnostic += f"\nDAVE: {state.dave_protocol_version} (listo: {state.can_encrypt}) | UDP puerto: {state.voice_port} | enviados localmente: {state.udp_sent} | fallidos: {state.udp_failed}"
+    await interaction.response.send_message((f"Actual: {current or 'Ninguna'}\nCola: {len(queue)}\n{preview}{diagnostic}\n{error}")[:1900], ephemeral=True, allowed_mentions=discord.AllowedMentions.none())
 
 async def index(request):
     return web.FileResponse(os.path.join(os.path.dirname(__file__), "index.html"))
